@@ -1,0 +1,288 @@
+import streamlit as st
+import yfinance as yf
+import pandas as pd
+import numpy as np
+import plotly.graph_objects as go
+import plotly.express as px
+from datetime import datetime, date
+import os
+from scipy import optimize
+
+# -----------------------------------------------------------------------------
+# CONFIGURATION
+# -----------------------------------------------------------------------------
+DATA_FOLDER = 'market_data'
+
+# Tickers
+TICKERS = {
+    "GOLDBEES": "GOLDBEES.NS",
+    "NIFTY100": "^CNX100", 
+    # "NIFTYMIDCAP150 (Proxy: Midcap 50)": "^NSEMDCP50", 
+    # "NIFTYSMLCAP250 (Proxy: Smallcap 100)": "^CNXSC",
+    "PPFAS": "0P0000YWL1.BO",
+    "BNDHNSMLCAP": "0P0001J6FU.BO",
+    # "NIPPONSMLCAP": "0P0000XVFY.BO",
+    # "HDFCMDCAP": "0P0000XW8F.BO"
+    "INVESCOMDCAP": "0P000093TC.BO",
+    "HDFCFLEXCAP": "0P00005WLZ.BO"
+}
+
+if not os.path.exists(DATA_FOLDER):
+    os.makedirs(DATA_FOLDER)
+
+# -----------------------------------------------------------------------------
+# MATH ENGINE
+# -----------------------------------------------------------------------------
+
+def xirr(cashflows, dates):
+    """Calculates Internal Rate of Return (XIRR)."""
+    if len(cashflows) != len(dates): return 0
+    start_date = dates[0]
+    days = np.array([(d - start_date).days for d in dates])
+    
+    def xnpv(rate, cashflows, days):
+        if rate <= -1.0: return float('inf')
+        return np.sum(cashflows / ((1 + rate) ** (days / 365.25)))
+
+    try:
+        return optimize.newton(lambda r: xnpv(r, cashflows, days), 0.1)
+    except:
+        return 0.0
+
+def calculate_drawdown(series):
+    """Calculates Drawdown Series and Max Drawdown %"""
+    comp_ret = (1 + series).cumprod()
+    peak = comp_ret.cummax()
+    drawdown = (comp_ret - peak) / peak
+    max_dd = drawdown.min() * 100
+    return drawdown * 100, max_dd
+
+def calculate_rolling_returns(series, years_list=[3, 5, 10]):
+    """Calculates Rolling CAGR."""
+    results = pd.DataFrame(index=series.index)
+    for yrs in years_list:
+        window = int(252 * yrs)
+        if len(series) > window:
+            start_values = series.shift(window)
+            rolling_cagr = (series / start_values) ** (1 / yrs) - 1
+            results[f'{yrs} Year'] = rolling_cagr * 100
+        else:
+            results[f'{yrs} Year'] = np.nan
+    return results.dropna(how='all')
+
+def calculate_sharpe(daily_returns, risk_free_rate=0.06):
+    """Annualized Sharpe Ratio"""
+    if daily_returns.empty or daily_returns.std() == 0: return 0
+    ann_vol = daily_returns.std() * np.sqrt(252)
+    ann_ret = (1 + daily_returns.mean())**252 - 1
+    return (ann_ret - risk_free_rate) / ann_vol
+
+# -----------------------------------------------------------------------------
+# DATA CLEANING & FETCHING
+# -----------------------------------------------------------------------------
+
+def clean_outliers(series, threshold=0.20):
+    """
+    Aggressive cleaning for Index data.
+    1. Removes values < 5.0 (Indices shouldn't be single digits).
+    2. Removes daily moves > 20% (Likely data glitch).
+    """
+    # 1. Absolute Value Filter
+    series = series.copy()
+    series[series < 5.0] = np.nan
+    series = series.ffill()
+    
+    # 2. Percentage Change Filter (Iterative to catch consecutive bad ticks)
+    # We check twice to handle the "drop" and the "recovery"
+    for _ in range(2):
+        pct = series.pct_change()
+        # Mark rows where daily move is > 20% or < -20%
+        is_outlier = (pct > threshold) | (pct < -threshold)
+        if is_outlier.any():
+            series.loc[is_outlier] = np.nan
+            series = series.ffill()
+            
+    return series
+
+def get_data(symbol, force_update=False):
+    safe_sym = symbol.replace('^', '').replace('=', '').split(' ')[0]
+    path = os.path.join(DATA_FOLDER, f"{safe_sym}.csv")
+    
+    series = pd.Series(dtype=float)
+
+    # 1. Try Local Load
+    if os.path.exists(path) and not force_update:
+        try:
+            df = pd.read_csv(path, index_col=0, parse_dates=True)
+            if not df.empty: 
+                series = df['Close']
+        except: pass
+
+    # 2. Download if needed
+    if series.empty:
+        try:
+            data = yf.download(symbol, start="2000-01-01", progress=False, auto_adjust=False)
+            if not data.empty:
+                if isinstance(data.columns, pd.MultiIndex):
+                    data.columns = data.columns.droplevel(1)
+                col = 'Adj Close' if 'Adj Close' in data.columns else 'Close'
+                if col in data.columns:
+                    series = data[col]
+                    # Save RAW data first
+                    series.to_frame(name='Close').to_csv(path)
+        except:
+            return pd.Series(dtype=float)
+            
+    if series.empty: return series
+
+    # 3. Apply Cleaning (Always run this, even on cached data)
+    series = series.replace(0, np.nan).ffill()
+    series = clean_outliers(series)
+    series.index = series.index.normalize()
+    
+    return series
+
+def fetch_aligned_data(selected_tickers, force=False):
+    combined = pd.DataFrame()
+    for name in selected_tickers:
+        symbol = TICKERS[name]
+        series = get_data(symbol, force)
+        if not series.empty:
+            series.name = name
+            combined = combined.join(series, how='outer')
+            
+    if combined.empty: return combined
+    return combined.ffill()
+
+# -----------------------------------------------------------------------------
+# UI
+# -----------------------------------------------------------------------------
+st.set_page_config(page_title="Portfolio Analytics", layout="wide")
+st.title("📈 Portfolio Analytics (Cleaned)")
+
+if st.sidebar.button("Force Reload Data"): st.session_state['force'] = True
+else: st.session_state['force'] = False
+
+start_d = st.sidebar.date_input("Start Date", date(2010, 1, 1))
+sip_amt = st.sidebar.number_input("Monthly SIP", value=10000)
+
+options = list(TICKERS.keys())
+selected = st.sidebar.multiselect("Assets", options, default=["NIFTY100", "GOLDBEES"])
+
+if not selected: st.stop()
+
+st.sidebar.subheader("Allocation")
+weights_raw = {k: st.sidebar.slider(k, 0, 100, 50) for k in selected}
+total_w = sum(weights_raw.values())
+if total_w == 0: st.error("Total allocation > 0 needed"); st.stop()
+weights = {k: v/total_w for k,v in weights_raw.items()}
+
+benchmark_name = st.sidebar.selectbox("Benchmark", selected, index=0)
+
+if st.button("Run Analysis"):
+    # Fetch
+    raw_df = fetch_aligned_data(selected, st.session_state['force'])
+    if raw_df.empty: st.error("No data."); st.stop()
+        
+    df_clean = raw_df.dropna() # Overlapping history
+    if df_clean.empty: st.error("No overlapping history."); st.stop()
+
+    # Returns
+    daily_rets_full = df_clean.pct_change().dropna()
+    port_ret_full = (daily_rets_full * [weights[c] for c in df_clean.columns]).sum(axis=1)
+    port_idx_full = (1 + port_ret_full).cumprod() * 100
+
+    # Slice for Display
+    mask_disp = daily_rets_full.index.date >= start_d
+    if not any(mask_disp): st.error("Start date is after available data."); st.stop()
+
+    # Sliced Data
+    ret_disp = daily_rets_full.loc[mask_disp]
+    port_ret_disp = port_ret_full.loc[mask_disp]
+    price_disp = df_clean.loc[df_clean.index.date >= start_d]
+
+    # --- METRICS ---
+
+    # 1. SIP
+    sip_df = price_disp.resample('M').last()
+    log, cfs, dates = [], [], []
+    invested, units = 0.0, {t:0.0 for t in df_clean.columns}
+    
+    for d, row in sip_df.iterrows():
+        inv, val = 0, 0
+        for t in df_clean.columns:
+            p = row[t]
+            if pd.notna(p) and p > 0:
+                amt = sip_amt * weights[t]
+                units[t] += amt/p
+                inv += amt
+                val += units[t]*p
+        invested += inv
+        log.append({'Date':d, 'Invested':invested, 'Value':val})
+        cfs.append(-inv)
+        dates.append(d)
+        
+    res = pd.DataFrame(log).set_index('Date')
+    xirr_val = 0
+    if not res.empty and len(res) > 1:
+        cfs[-1] += res['Value'].iloc[-1]
+        xirr_val = xirr(np.array(cfs), dates)
+
+    # 2. Risk
+    bench_ret_disp = ret_disp[benchmark_name]
+    risk_df = pd.concat([port_ret_disp, bench_ret_disp], axis=1).dropna()
+    risk_df.columns = ['Port', 'Bench']
+    
+    if not risk_df.empty:
+        up = risk_df[risk_df['Bench'] > 0]
+        upside = (up['Port'].mean()/up['Bench'].mean())*100 if not up.empty else 0
+        dn = risk_df[risk_df['Bench'] < 0]
+        downside = (dn['Port'].mean()/dn['Bench'].mean())*100 if not dn.empty else 0
+        sharpe = calculate_sharpe(risk_df['Port'])
+        
+        # Drawdown
+        dd_port, max_dd_port = calculate_drawdown(risk_df['Port'])
+        dd_bench, max_dd_bench = calculate_drawdown(risk_df['Bench'])
+    else:
+        upside, downside, sharpe, max_dd_port, max_dd_bench = 0,0,0,0,0
+        dd_port = pd.Series()
+
+    # 3. Rolling
+    roll_full = calculate_rolling_returns(port_idx_full, [3,5,10])
+    roll_disp = roll_full[roll_full.index.date >= start_d]
+
+    # --- TABS ---
+    t1, t2, t3 = st.tabs(["💰 Wealth", "📊 Risk", "📉 Rolling"])
+    
+    with t1:
+        c1, c2, c3 = st.columns(3)
+        c1.metric("Invested", f"₹{invested:,.0f}")
+        c2.metric("Value", f"₹{res['Value'].iloc[-1]:,.0f}" if not res.empty else "0")
+        c3.metric("XIRR", f"{xirr_val*100:.2f}%")
+        if not res.empty:
+            fig = go.Figure()
+            fig.add_trace(go.Scatter(x=res.index, y=res['Invested'], name='Invested', line=dict(dash='dash', color='grey')))
+            fig.add_trace(go.Scatter(x=res.index, y=res['Value'], name='Value', fill='tonexty', line=dict(color='green')))
+            st.plotly_chart(fig, use_container_width=True)
+
+    with t2:
+        c1, c2, c3, c4, c5 = st.columns(5)
+        c1.metric("Sharpe", f"{sharpe:.2f}")
+        c2.metric("Max DD (Port)", f"{max_dd_port:.2f}%")
+        c3.metric("Max DD (Bench)", f"{max_dd_bench:.2f}%")
+        c4.metric("Upside", f"{upside:.0f}")
+        c5.metric("Downside", f"{downside:.0f}")
+        
+        if not dd_port.empty:
+            fig = go.Figure()
+            fig.add_trace(go.Scatter(x=dd_port.index, y=dd_port, name='Portfolio', fill='tozeroy'))
+            fig.add_trace(go.Scatter(x=dd_bench.index, y=dd_bench, name='Benchmark', line=dict(color='red', dash='dot')))
+            st.plotly_chart(fig, use_container_width=True)
+
+    with t3:
+        if roll_disp.dropna(how='all').empty:
+            st.warning("Insufficient data for rolling returns.")
+        else:
+            fig = px.line(roll_disp, title="Rolling CAGR", labels={'value':'CAGR %'})
+            fig.add_hline(y=0, line_color='red')
+            st.plotly_chart(fig, use_container_width=True)
