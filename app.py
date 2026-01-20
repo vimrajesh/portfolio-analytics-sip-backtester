@@ -58,6 +58,7 @@ def calculate_rolling_returns(series, years_list=[3, 5, 10]):
         window = int(252 * yrs)
         if len(series) > window:
             start_values = series.shift(window)
+            # CAGR Formula
             rolling_cagr = (series / start_values) ** (1 / yrs) - 1
             results[f'{yrs} Year'] = rolling_cagr * 100
         else:
@@ -75,18 +76,34 @@ def calculate_sharpe(daily_returns, risk_free_rate=0.06):
 # DATA CLEANING & FETCHING
 # -----------------------------------------------------------------------------
 
-def clean_outliers(series, threshold=0.20):
-    """Aggressive cleaning for Index data."""
+def clean_outliers(series):
+    """
+    Robust Cleaning using Rolling Median.
+    Removes data spikes/drops that deviate significantly from the 5-day trend.
+    """
     series = series.copy()
-    series[series < 5.0] = np.nan
-    series = series.ffill()
     
-    for _ in range(2):
-        pct = series.pct_change()
-        is_outlier = (pct > threshold) | (pct < -threshold)
-        if is_outlier.any():
-            series.loc[is_outlier] = np.nan
-            series = series.ffill()
+    # 1. Remove near-zero artifacts
+    series[series <= 0.1] = np.nan 
+    series = series.ffill()
+
+    # 2. Rolling Median Filter
+    # We compare Price[t] vs Median of [t-2, t-1, t, t+1, t+2]
+    # This detects single-day glitches effectively.
+    rolling_med = series.rolling(window=5, center=True).median()
+    
+    # Fill edges of median (first 2 and last 2 days) to avoid NaN comparison
+    rolling_med = rolling_med.fillna(method='bfill').fillna(method='ffill')
+    
+    # Threshold: If price is < 50% of median or > 200% of median, it's likely a glitch
+    # (Even in crashes, Index/ETFs don't drop 50% in a day and recover next day)
+    is_bad = (series < 0.5 * rolling_med) | (series > 2.0 * rolling_med)
+    
+    if is_bad.any():
+        print(f"cleaned {is_bad.sum()} bad ticks.")
+        series.loc[is_bad] = np.nan
+        series = series.ffill()
+        
     return series
 
 def get_data(symbol, force_update=False):
@@ -95,30 +112,55 @@ def get_data(symbol, force_update=False):
     path = os.path.join(DATA_FOLDER, f"{safe_sym}.csv")
     
     series = pd.Series(dtype=float)
+    need_download = True
 
+    # 1. Try Loading Local
     if os.path.exists(path) and not force_update:
         try:
             df = pd.read_csv(path, index_col=0, parse_dates=True)
-            if not df.empty: series = df['Close']
-        except: pass
+            if not df.empty and 'Close' in df.columns:
+                last_date = df.index[-1].date()
+                if (date.today() - last_date).days > 3:
+                    need_download = True
+                else:
+                    series = df['Close']
+                    need_download = False
+        except: 
+            need_download = True
 
-    if series.empty:
+    # 2. Download from Yahoo
+    if need_download:
         try:
-            # Download from Yahoo
-            data = yf.download(symbol, start="2000-01-01", progress=False, auto_adjust=False)
+            data = yf.download(symbol, period="max", progress=False, auto_adjust=True)
             if not data.empty:
+                # Column Extraction
+                target_col = None
                 if isinstance(data.columns, pd.MultiIndex):
-                    data.columns = data.columns.droplevel(1)
-                col = 'Adj Close' if 'Adj Close' in data.columns else 'Close'
-                if col in data.columns:
-                    series = data[col]
+                    if 'Close' in data.columns.get_level_values(0):
+                        target_col = data['Close']
+                        if isinstance(target_col, pd.DataFrame): target_col = target_col.iloc[:, 0]
+                    elif 'Close' in data.columns.get_level_values(1):
+                         data.columns = data.columns.droplevel(0)
+                         if 'Close' in data.columns: target_col = data['Close']
+                else:
+                    if 'Close' in data.columns: target_col = data['Close']
+                    elif 'Adj Close' in data.columns: target_col = data['Adj Close']
+                
+                if target_col is not None:
+                    series = target_col
                     series.to_frame(name='Close').to_csv(path)
-        except: return pd.Series(dtype=float)
+        except Exception as e:
+            print(f"Error downloading {symbol}: {e}")
+            return pd.Series(dtype=float)
             
     if series.empty: return series
 
+    # 3. Clean Data (Apply to ALL assets now)
     series = series.replace(0, np.nan).ffill()
+    
+    # Apply robust cleaner to everything to prevent Rolling Return spikes
     series = clean_outliers(series)
+        
     series.index = series.index.normalize()
     return series
 
@@ -140,7 +182,11 @@ def fetch_aligned_data(ticker_dict, selected_keys, force=False):
 st.set_page_config(page_title="Portfolio Analytics", layout="wide")
 st.title("📈 Portfolio Analytics (Step-Up SIP)")
 
-if st.sidebar.button("Force Reload Data"): st.session_state['force'] = True
+if 'flash_msg' in st.session_state:
+    st.sidebar.success(st.session_state['flash_msg'])
+    del st.session_state['flash_msg']
+
+if st.sidebar.button("Force Reload All Data"): st.session_state['force'] = True
 else: st.session_state['force'] = False
 
 # --- DYNAMIC TICKER LOGIC ---
@@ -148,21 +194,22 @@ if 'custom_tickers' not in st.session_state:
     st.session_state['custom_tickers'] = {}
 
 with st.sidebar.expander("➕ Add Custom Asset"):
-    st.caption("E.g. Name: Reliance, Symbol: RELIANCE.NS")
-    c_name = st.text_input("Asset Name")
-    c_sym = st.text_input("Yahoo Symbol")
+    st.caption("E.g. Name: TCS, Symbol: TCS.NS")
+    c_name = st.text_input("Asset Name", key="c_name_in")
+    c_sym = st.text_input("Yahoo Symbol", key="c_sym_in")
     
     col_add, col_clear = st.columns(2)
     if col_add.button("Add Asset"):
         if c_name and c_sym:
-            st.session_state['custom_tickers'][c_name] = c_sym
-            st.success(f"Added {c_name}")
-            st.rerun() # Refresh to update list
+            st.session_state['custom_tickers'][c_name] = c_sym.upper().strip()
+            st.session_state['flash_msg'] = f"✅ Added: {c_name}"
+            st.rerun() 
         else:
             st.error("Name and Symbol required")
             
     if col_clear.button("Clear Custom"):
         st.session_state['custom_tickers'] = {}
+        st.session_state['flash_msg'] = "Custom assets cleared."
         st.rerun()
 
 # Merge Default + Custom
@@ -207,15 +254,28 @@ st.sidebar.plotly_chart(px.pie(names=weights.keys(), values=weights.values(), ho
 benchmark_name = st.sidebar.selectbox("Benchmark", selected, index=0)
 
 if st.button("Run Analysis"):
-    # Fetch using ALL_TICKERS
+    # Fetch Data
     raw_df = fetch_aligned_data(ALL_TICKERS, selected, st.session_state['force'])
     
-    if raw_df.empty: st.error("No data."); st.stop()
+    if raw_df.empty: 
+        st.error("No data fetched.")
+        st.stop()
+
+    missing_assets = [t for t in selected if t not in raw_df.columns]
+    if missing_assets:
+        st.error(f"❌ Missing data for: {', '.join(missing_assets)}")
+        st.stop()
+
+    if benchmark_name not in raw_df.columns:
+        st.error(f"❌ Benchmark '{benchmark_name}' data missing.")
+        st.stop()
         
     df_clean = raw_df.dropna()
-    if df_clean.empty: st.error("No overlapping history."); st.stop()
+    if df_clean.empty: 
+        st.error("No overlapping historical data found.")
+        st.stop()
 
-    # Calculate Returns (Full History for Rolling)
+    # Calculate Returns (Full History)
     daily_rets_full = df_clean.pct_change().dropna()
     port_ret_full = (daily_rets_full * [weights[c] for c in df_clean.columns]).sum(axis=1)
     port_idx_full = (1 + port_ret_full).cumprod() * 100
@@ -228,7 +288,7 @@ if st.button("Run Analysis"):
     port_ret_disp = port_ret_full.loc[mask_disp]
     price_disp = df_clean.loc[df_clean.index.date >= start_d]
 
-    # --- SIP CALCULATION (DUAL: PORTFOLIO & BENCHMARK) ---
+    # --- SIP CALCULATION ---
     sip_df = price_disp.resample('M').last()
     
     log = []
@@ -236,7 +296,6 @@ if st.button("Run Analysis"):
     dates = []
     invested = 0.0
     
-    # Trackers
     units_port = {t:0.0 for t in df_clean.columns}
     units_bench = 0.0
     
@@ -249,7 +308,7 @@ if st.button("Run Analysis"):
             
         inv_port, val_port = 0, 0
         
-        # 1. Invest in Portfolio
+        # Portfolio
         for t in df_clean.columns:
             p = row[t]
             if pd.notna(p) and p > 0:
@@ -258,7 +317,7 @@ if st.button("Run Analysis"):
                 inv_port += amt
                 val_port += units_port[t]*p
         
-        # 2. Invest in Benchmark
+        # Benchmark
         bench_price = row[benchmark_name]
         val_bench = 0
         if pd.notna(bench_price) and bench_price > 0:
@@ -279,7 +338,7 @@ if st.button("Run Analysis"):
         
     res = pd.DataFrame(log).set_index('Date')
     
-    # --- XIRR ---
+    # XIRR
     xirr_port, xirr_bench = 0, 0
     if not res.empty and len(res) > 1:
         cfs_port = cfs.copy(); cfs_port[-1] += res['Port_Value'].iloc[-1]
@@ -288,7 +347,7 @@ if st.button("Run Analysis"):
         cfs_bench = cfs.copy(); cfs_bench[-1] += res['Bench_Value'].iloc[-1]
         xirr_bench = xirr(np.array(cfs_bench), dates)
 
-    # --- RISK ---
+    # Risk Metrics
     bench_ret_disp = ret_disp[benchmark_name]
     risk_df = pd.concat([port_ret_disp, bench_ret_disp], axis=1).dropna()
     risk_df.columns = ['Port', 'Bench']
@@ -305,7 +364,7 @@ if st.button("Run Analysis"):
         upside, downside, sharpe, max_dd_port, max_dd_bench = 0,0,0,0,0
         dd_port = pd.Series()
 
-    # --- ROLLING ---
+    # Rolling
     roll_full = calculate_rolling_returns(port_idx_full, [3,5,10])
     roll_disp = roll_full[roll_full.index.date >= start_d]
     
@@ -314,15 +373,20 @@ if st.button("Run Analysis"):
     bench_roll_full = calculate_rolling_returns(bench_idx_full, [3,5,10])
     bench_roll_disp = bench_roll_full[bench_roll_full.index.date >= start_d]
 
-    # --- DISPLAY ---
+    # Display
     t1, t2, t3 = st.tabs(["💰 Wealth & SIP", "📊 Risk", "📉 Rolling"])
     
     with t1:
         c1, c2, c3, c4 = st.columns(4)
+        delta=f"{(xirr_port-xirr_bench)*100:.2f}%"
+        if xirr_port - xirr_bench >= 0.0:
+            delta = f"Outperforms Benchmark by {delta}"
+        else:
+            delta = f"Underperforms Benchmark by {delta}"            
         c1.metric("Total Invested", f"₹{invested:,.0f}")
         c2.metric("Portfolio Value", f"₹{res['Port_Value'].iloc[-1]:,.0f}" if not res.empty else "0")
-        c3.metric("Portfolio XIRR", f"{xirr_port*100:.2f}%")
-        c4.metric("Benchmark XIRR", f"{xirr_bench*100:.2f}%", delta=f"{(xirr_port-xirr_bench)*100:.2f}%")
+        c3.metric("Portfolio XIRR", f"{xirr_port*100:.2f}%", delta = delta)
+        c4.metric("Benchmark XIRR", f"{xirr_bench*100:.2f}%")
         
         if enable_step_up:
             st.caption(f"Includes {step_up_pct}% annual step-up. Final monthly installment: ₹{current_monthly_sip:,.0f}")
