@@ -13,8 +13,8 @@ from scipy import optimize
 # -----------------------------------------------------------------------------
 DATA_FOLDER = 'market_data'
 
-# Tickers
-TICKERS = {
+# Default Built-in Tickers
+DEFAULT_TICKERS = {
     "GOLDBEES": "GOLDBEES.NS",
     "NIFTY100": "^CNX100", 
     "NIFTYMIDCAP150 (Proxy: Midcap 50)": "^NSEMDCP50", 
@@ -90,7 +90,8 @@ def clean_outliers(series, threshold=0.20):
     return series
 
 def get_data(symbol, force_update=False):
-    safe_sym = symbol.replace('^', '').replace('=', '').split(' ')[0]
+    # Sanitize symbol for filename
+    safe_sym = symbol.replace('^', '').replace('=', '').replace(':', '').split(' ')[0]
     path = os.path.join(DATA_FOLDER, f"{safe_sym}.csv")
     
     series = pd.Series(dtype=float)
@@ -103,6 +104,7 @@ def get_data(symbol, force_update=False):
 
     if series.empty:
         try:
+            # Download from Yahoo
             data = yf.download(symbol, start="2000-01-01", progress=False, auto_adjust=False)
             if not data.empty:
                 if isinstance(data.columns, pd.MultiIndex):
@@ -120,10 +122,10 @@ def get_data(symbol, force_update=False):
     series.index = series.index.normalize()
     return series
 
-def fetch_aligned_data(selected_tickers, force=False):
+def fetch_aligned_data(ticker_dict, selected_keys, force=False):
     combined = pd.DataFrame()
-    for name in selected_tickers:
-        symbol = TICKERS[name]
+    for name in selected_keys:
+        symbol = ticker_dict[name]
         series = get_data(symbol, force)
         if not series.empty:
             series.name = name
@@ -141,22 +143,42 @@ st.title("📈 Portfolio Analytics (Step-Up SIP)")
 if st.sidebar.button("Force Reload Data"): st.session_state['force'] = True
 else: st.session_state['force'] = False
 
-# Date Inputs
+# --- DYNAMIC TICKER LOGIC ---
+if 'custom_tickers' not in st.session_state:
+    st.session_state['custom_tickers'] = {}
+
+with st.sidebar.expander("➕ Add Custom Asset"):
+    st.caption("E.g. Name: Reliance, Symbol: RELIANCE.NS")
+    c_name = st.text_input("Asset Name")
+    c_sym = st.text_input("Yahoo Symbol")
+    
+    col_add, col_clear = st.columns(2)
+    if col_add.button("Add Asset"):
+        if c_name and c_sym:
+            st.session_state['custom_tickers'][c_name] = c_sym
+            st.success(f"Added {c_name}")
+            st.rerun() # Refresh to update list
+        else:
+            st.error("Name and Symbol required")
+            
+    if col_clear.button("Clear Custom"):
+        st.session_state['custom_tickers'] = {}
+        st.rerun()
+
+# Merge Default + Custom
+ALL_TICKERS = {**DEFAULT_TICKERS, **st.session_state['custom_tickers']}
+
+# --- INPUTS ---
+st.sidebar.write("---")
 start_d = st.sidebar.date_input("Start Date", date(2010, 1, 1))
 
-st.sidebar.write("---")
 st.sidebar.subheader("SIP Settings")
 sip_amt_initial = st.sidebar.number_input("Initial Monthly SIP", value=10000)
-
-# Step Up Logic
 enable_step_up = st.sidebar.checkbox("Enable Annual Step-up?")
-if enable_step_up:
-    step_up_pct = st.sidebar.number_input("Step-up % (Annual)", value=10.0, step=1.0)
-else:
-    step_up_pct = 0.0
+step_up_pct = st.sidebar.number_input("Step-up % (Annual)", value=10.0, step=1.0) if enable_step_up else 0.0
 
-options = list(TICKERS.keys())
-selected = st.sidebar.multiselect("Assets", options, default=["NIFTY100", "GOLDBEES"])
+options = list(ALL_TICKERS.keys())
+selected = st.sidebar.multiselect("Select Assets", options, default=["NIFTY100", "GOLDBEES"])
 
 if not selected: st.stop()
 
@@ -185,8 +207,9 @@ st.sidebar.plotly_chart(px.pie(names=weights.keys(), values=weights.values(), ho
 benchmark_name = st.sidebar.selectbox("Benchmark", selected, index=0)
 
 if st.button("Run Analysis"):
-    # Fetch
-    raw_df = fetch_aligned_data(selected, st.session_state['force'])
+    # Fetch using ALL_TICKERS
+    raw_df = fetch_aligned_data(ALL_TICKERS, selected, st.session_state['force'])
+    
     if raw_df.empty: st.error("No data."); st.stop()
         
     df_clean = raw_df.dropna()
@@ -209,15 +232,12 @@ if st.button("Run Analysis"):
     sip_df = price_disp.resample('M').last()
     
     log = []
-    cfs = [] # For XIRR (Common outflows)
+    cfs = [] 
     dates = []
-    
     invested = 0.0
     
-    # Portfolio Trackers
+    # Trackers
     units_port = {t:0.0 for t in df_clean.columns}
-    
-    # Benchmark Trackers (What if we invested 100% in Benchmark?)
     units_bench = 0.0
     
     current_monthly_sip = sip_amt_initial
@@ -238,14 +258,14 @@ if st.button("Run Analysis"):
                 inv_port += amt
                 val_port += units_port[t]*p
         
-        # 2. Invest in Benchmark (Same Amount)
+        # 2. Invest in Benchmark
         bench_price = row[benchmark_name]
         val_bench = 0
         if pd.notna(bench_price) and bench_price > 0:
             units_bench += current_monthly_sip / bench_price
             val_bench = units_bench * bench_price
         
-        invested += current_monthly_sip # Same invested amount for both
+        invested += current_monthly_sip
         
         log.append({
             'Date': d, 
@@ -254,28 +274,21 @@ if st.button("Run Analysis"):
             'Bench_Value': val_bench,
             'Monthly_SIP': current_monthly_sip
         })
-        
         cfs.append(-current_monthly_sip)
         dates.append(d)
         
     res = pd.DataFrame(log).set_index('Date')
     
-    # --- XIRR CALCULATION ---
-    xirr_port = 0
-    xirr_bench = 0
-    
+    # --- XIRR ---
+    xirr_port, xirr_bench = 0, 0
     if not res.empty and len(res) > 1:
-        # 1. Portfolio XIRR
-        cfs_port = cfs.copy()
-        cfs_port[-1] += res['Port_Value'].iloc[-1]
+        cfs_port = cfs.copy(); cfs_port[-1] += res['Port_Value'].iloc[-1]
         xirr_port = xirr(np.array(cfs_port), dates)
         
-        # 2. Benchmark XIRR
-        cfs_bench = cfs.copy()
-        cfs_bench[-1] += res['Bench_Value'].iloc[-1]
+        cfs_bench = cfs.copy(); cfs_bench[-1] += res['Bench_Value'].iloc[-1]
         xirr_bench = xirr(np.array(cfs_bench), dates)
 
-    # --- RISK & RATIOS ---
+    # --- RISK ---
     bench_ret_disp = ret_disp[benchmark_name]
     risk_df = pd.concat([port_ret_disp, bench_ret_disp], axis=1).dropna()
     risk_df.columns = ['Port', 'Bench']
@@ -308,14 +321,13 @@ if st.button("Run Analysis"):
         c1, c2, c3, c4 = st.columns(4)
         c1.metric("Total Invested", f"₹{invested:,.0f}")
         c2.metric("Portfolio Value", f"₹{res['Port_Value'].iloc[-1]:,.0f}" if not res.empty else "0")
-        c3.metric("Portfolio XIRR", f"{xirr_port*100:.2f}%", delta=f"{(xirr_port-xirr_bench)*100:.2f}%")
-        c4.metric("Benchmark XIRR", f"{xirr_bench*100:.2f}%")
+        c3.metric("Portfolio XIRR", f"{xirr_port*100:.2f}%")
+        c4.metric("Benchmark XIRR", f"{xirr_bench*100:.2f}%", delta=f"{(xirr_port-xirr_bench)*100:.2f}%")
         
         if enable_step_up:
             st.caption(f"Includes {step_up_pct}% annual step-up. Final monthly installment: ₹{current_monthly_sip:,.0f}")
 
         if not res.empty:
-            # Portfolio Graph
             st.subheader("Your Portfolio Growth")
             fig = go.Figure()
             fig.add_trace(go.Scatter(x=res.index, y=res['Invested'], name='Invested', line=dict(dash='dash', color='grey')))
@@ -323,8 +335,6 @@ if st.button("Run Analysis"):
             st.plotly_chart(fig, use_container_width=True)
             
             st.write("---")
-            
-            # Benchmark Graph
             st.subheader(f"Benchmark Growth ({benchmark_name})")
             fig_b = go.Figure()
             fig_b.add_trace(go.Scatter(x=res.index, y=res['Invested'], name='Invested', line=dict(dash='dash', color='grey')))
@@ -347,18 +357,15 @@ if st.button("Run Analysis"):
 
     with t3:
         st.subheader("Portfolio Rolling CAGR")
-        if roll_disp.dropna(how='all').empty:
-            st.warning("Insufficient data.")
+        if roll_disp.dropna(how='all').empty: st.warning("Insufficient data.")
         else:
             fig = px.line(roll_disp, title="Portfolio Rolling Returns", labels={'value':'CAGR %'})
             fig.add_hline(y=0, line_color='red')
             st.plotly_chart(fig, use_container_width=True)
 
         st.write("---")
-        
         st.subheader(f"Benchmark Rolling CAGR ({benchmark_name})")
-        if bench_roll_disp.dropna(how='all').empty:
-             st.warning("Insufficient data.")
+        if bench_roll_disp.dropna(how='all').empty: st.warning("Insufficient data.")
         else:
             fig_b = px.line(bench_roll_disp, title=f"Benchmark Rolling Returns: {benchmark_name}", labels={'value':'CAGR %'})
             fig_b.add_hline(y=0, line_color='red')
