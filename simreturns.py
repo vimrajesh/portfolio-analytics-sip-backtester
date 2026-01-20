@@ -17,14 +17,8 @@ DATA_FOLDER = 'market_data'
 TICKERS = {
     "GOLDBEES": "GOLDBEES.NS",
     "NIFTY100": "^CNX100", 
-    # "NIFTYMIDCAP150 (Proxy: Midcap 50)": "^NSEMDCP50", 
-    # "NIFTYSMLCAP250 (Proxy: Smallcap 100)": "^CNXSC",
-    "PPFAS": "0P0000YWL1.BO",
-    "BNDHNSMLCAP": "0P0001J6FU.BO",
-    # "NIPPONSMLCAP": "0P0000XVFY.BO",
-    # "HDFCMDCAP": "0P0000XW8F.BO"
-    "INVESCOMDCAP": "0P000093TC.BO",
-    "HDFCFLEXCAP": "0P00005WLZ.BO"
+    "NIFTYMIDCAP150 (Proxy: Midcap 50)": "^NSEMDCP50", 
+    "NIFTYSMLCAP250 (Proxy: Smallcap 100)": "^CNXSC"
 }
 
 if not os.path.exists(DATA_FOLDER):
@@ -219,10 +213,8 @@ if st.button("Run Analysis"):
     
     current_monthly_sip = sip_amt_initial
     
-    # Enumerate to track month count for annual step up
     for month_idx, (d, row) in enumerate(sip_df.iterrows()):
         
-        # Apply Step Up every 12 months (excluding month 0)
         if enable_step_up and month_idx > 0 and month_idx % 12 == 0:
             current_monthly_sip = current_monthly_sip * (1 + step_up_pct/100)
             
@@ -230,7 +222,6 @@ if st.button("Run Analysis"):
         for t in df_clean.columns:
             p = row[t]
             if pd.notna(p) and p > 0:
-                # Allocation based on current stepped-up amount
                 amt = current_monthly_sip * weights[t]
                 units[t] += amt/p
                 inv += amt
@@ -243,7 +234,6 @@ if st.button("Run Analysis"):
         
     res = pd.DataFrame(log).set_index('Date')
     
-    # XIRR
     xirr_val = 0
     if not res.empty and len(res) > 1:
         cfs[-1] += res['Value'].iloc[-1]
@@ -266,9 +256,19 @@ if st.button("Run Analysis"):
         upside, downside, sharpe, max_dd_port, max_dd_bench = 0,0,0,0,0
         dd_port = pd.Series()
 
-    # --- ROLLING ---
+    # --- ROLLING (PORTFOLIO) ---
     roll_full = calculate_rolling_returns(port_idx_full, [3,5,10])
     roll_disp = roll_full[roll_full.index.date >= start_d]
+
+    # --- ROLLING (BENCHMARK) ---
+    # 1. Get full history of benchmark returns
+    bench_ret_full = daily_rets_full[benchmark_name]
+    # 2. Create Benchmark Index (starts at 100)
+    bench_idx_full = (1 + bench_ret_full).cumprod() * 100
+    # 3. Calculate Rolling Returns
+    bench_roll_full = calculate_rolling_returns(bench_idx_full, [3,5,10])
+    # 4. Slice for display
+    bench_roll_disp = bench_roll_full[bench_roll_full.index.date >= start_d]
 
     # --- DISPLAY ---
     t1, t2, t3 = st.tabs(["💰 Wealth & SIP", "📊 Risk", "📉 Rolling"])
@@ -303,9 +303,22 @@ if st.button("Run Analysis"):
             st.plotly_chart(fig, use_container_width=True)
 
     with t3:
+        # Portfolio Graph
+        st.subheader("Portfolio Rolling CAGR")
         if roll_disp.dropna(how='all').empty:
-            st.warning("Insufficient data for rolling returns.")
+            st.warning("Insufficient data for portfolio rolling returns.")
         else:
-            fig = px.line(roll_disp, title="Rolling CAGR", labels={'value':'CAGR %'})
+            fig = px.line(roll_disp, title="Portfolio Rolling Returns", labels={'value':'CAGR %'})
             fig.add_hline(y=0, line_color='red')
             st.plotly_chart(fig, use_container_width=True)
+
+        st.write("---")
+        
+        # Benchmark Graph
+        st.subheader(f"Benchmark Rolling CAGR ({benchmark_name})")
+        if bench_roll_disp.dropna(how='all').empty:
+             st.warning(f"Insufficient data for {benchmark_name} rolling returns.")
+        else:
+            fig_b = px.line(bench_roll_disp, title=f"Benchmark Rolling Returns: {benchmark_name}", labels={'value':'CAGR %'})
+            fig_b.add_hline(y=0, line_color='red')
+            st.plotly_chart(fig_b, use_container_width=True)
