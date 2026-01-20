@@ -205,11 +205,20 @@ if st.button("Run Analysis"):
     port_ret_disp = port_ret_full.loc[mask_disp]
     price_disp = df_clean.loc[df_clean.index.date >= start_d]
 
-    # --- SIP CALCULATION (WITH STEP UP) ---
+    # --- SIP CALCULATION (DUAL: PORTFOLIO & BENCHMARK) ---
     sip_df = price_disp.resample('M').last()
     
-    log, cfs, dates = [], [], []
-    invested, units = 0.0, {t:0.0 for t in df_clean.columns}
+    log = []
+    cfs = [] # For XIRR (Common outflows)
+    dates = []
+    
+    invested = 0.0
+    
+    # Portfolio Trackers
+    units_port = {t:0.0 for t in df_clean.columns}
+    
+    # Benchmark Trackers (What if we invested 100% in Benchmark?)
+    units_bench = 0.0
     
     current_monthly_sip = sip_amt_initial
     
@@ -218,26 +227,53 @@ if st.button("Run Analysis"):
         if enable_step_up and month_idx > 0 and month_idx % 12 == 0:
             current_monthly_sip = current_monthly_sip * (1 + step_up_pct/100)
             
-        inv, val = 0, 0
+        inv_port, val_port = 0, 0
+        
+        # 1. Invest in Portfolio
         for t in df_clean.columns:
             p = row[t]
             if pd.notna(p) and p > 0:
                 amt = current_monthly_sip * weights[t]
-                units[t] += amt/p
-                inv += amt
-                val += units[t]*p
+                units_port[t] += amt/p
+                inv_port += amt
+                val_port += units_port[t]*p
         
-        invested += inv
-        log.append({'Date':d, 'Invested':invested, 'Value':val, 'Monthly_SIP': current_monthly_sip})
-        cfs.append(-inv)
+        # 2. Invest in Benchmark (Same Amount)
+        bench_price = row[benchmark_name]
+        val_bench = 0
+        if pd.notna(bench_price) and bench_price > 0:
+            units_bench += current_monthly_sip / bench_price
+            val_bench = units_bench * bench_price
+        
+        invested += current_monthly_sip # Same invested amount for both
+        
+        log.append({
+            'Date': d, 
+            'Invested': invested, 
+            'Port_Value': val_port, 
+            'Bench_Value': val_bench,
+            'Monthly_SIP': current_monthly_sip
+        })
+        
+        cfs.append(-current_monthly_sip)
         dates.append(d)
         
     res = pd.DataFrame(log).set_index('Date')
     
-    xirr_val = 0
+    # --- XIRR CALCULATION ---
+    xirr_port = 0
+    xirr_bench = 0
+    
     if not res.empty and len(res) > 1:
-        cfs[-1] += res['Value'].iloc[-1]
-        xirr_val = xirr(np.array(cfs), dates)
+        # 1. Portfolio XIRR
+        cfs_port = cfs.copy()
+        cfs_port[-1] += res['Port_Value'].iloc[-1]
+        xirr_port = xirr(np.array(cfs_port), dates)
+        
+        # 2. Benchmark XIRR
+        cfs_bench = cfs.copy()
+        cfs_bench[-1] += res['Bench_Value'].iloc[-1]
+        xirr_bench = xirr(np.array(cfs_bench), dates)
 
     # --- RISK & RATIOS ---
     bench_ret_disp = ret_disp[benchmark_name]
@@ -256,37 +292,44 @@ if st.button("Run Analysis"):
         upside, downside, sharpe, max_dd_port, max_dd_bench = 0,0,0,0,0
         dd_port = pd.Series()
 
-    # --- ROLLING (PORTFOLIO) ---
+    # --- ROLLING ---
     roll_full = calculate_rolling_returns(port_idx_full, [3,5,10])
     roll_disp = roll_full[roll_full.index.date >= start_d]
-
-    # --- ROLLING (BENCHMARK) ---
-    # 1. Get full history of benchmark returns
+    
     bench_ret_full = daily_rets_full[benchmark_name]
-    # 2. Create Benchmark Index (starts at 100)
     bench_idx_full = (1 + bench_ret_full).cumprod() * 100
-    # 3. Calculate Rolling Returns
     bench_roll_full = calculate_rolling_returns(bench_idx_full, [3,5,10])
-    # 4. Slice for display
     bench_roll_disp = bench_roll_full[bench_roll_full.index.date >= start_d]
 
     # --- DISPLAY ---
     t1, t2, t3 = st.tabs(["💰 Wealth & SIP", "📊 Risk", "📉 Rolling"])
     
     with t1:
-        c1, c2, c3 = st.columns(3)
+        c1, c2, c3, c4 = st.columns(4)
         c1.metric("Total Invested", f"₹{invested:,.0f}")
-        c2.metric("Current Value", f"₹{res['Value'].iloc[-1]:,.0f}" if not res.empty else "0")
-        c3.metric("XIRR", f"{xirr_val*100:.2f}%")
+        c2.metric("Portfolio Value", f"₹{res['Port_Value'].iloc[-1]:,.0f}" if not res.empty else "0")
+        c3.metric("Portfolio XIRR", f"{xirr_port*100:.2f}%", delta=f"{(xirr_port-xirr_bench)*100:.2f}%")
+        c4.metric("Benchmark XIRR", f"{xirr_bench*100:.2f}%")
         
         if enable_step_up:
             st.caption(f"Includes {step_up_pct}% annual step-up. Final monthly installment: ₹{current_monthly_sip:,.0f}")
 
         if not res.empty:
+            # Portfolio Graph
+            st.subheader("Your Portfolio Growth")
             fig = go.Figure()
             fig.add_trace(go.Scatter(x=res.index, y=res['Invested'], name='Invested', line=dict(dash='dash', color='grey')))
-            fig.add_trace(go.Scatter(x=res.index, y=res['Value'], name='Value', fill='tonexty', line=dict(color='green')))
+            fig.add_trace(go.Scatter(x=res.index, y=res['Port_Value'], name='Portfolio Value', fill='tonexty', line=dict(color='green')))
             st.plotly_chart(fig, use_container_width=True)
+            
+            st.write("---")
+            
+            # Benchmark Graph
+            st.subheader(f"Benchmark Growth ({benchmark_name})")
+            fig_b = go.Figure()
+            fig_b.add_trace(go.Scatter(x=res.index, y=res['Invested'], name='Invested', line=dict(dash='dash', color='grey')))
+            fig_b.add_trace(go.Scatter(x=res.index, y=res['Bench_Value'], name='Benchmark Value', fill='tonexty', line=dict(color='blue')))
+            st.plotly_chart(fig_b, use_container_width=True)
 
     with t2:
         c1, c2, c3, c4, c5 = st.columns(5)
@@ -303,10 +346,9 @@ if st.button("Run Analysis"):
             st.plotly_chart(fig, use_container_width=True)
 
     with t3:
-        # Portfolio Graph
         st.subheader("Portfolio Rolling CAGR")
         if roll_disp.dropna(how='all').empty:
-            st.warning("Insufficient data for portfolio rolling returns.")
+            st.warning("Insufficient data.")
         else:
             fig = px.line(roll_disp, title="Portfolio Rolling Returns", labels={'value':'CAGR %'})
             fig.add_hline(y=0, line_color='red')
@@ -314,10 +356,9 @@ if st.button("Run Analysis"):
 
         st.write("---")
         
-        # Benchmark Graph
         st.subheader(f"Benchmark Rolling CAGR ({benchmark_name})")
         if bench_roll_disp.dropna(how='all').empty:
-             st.warning(f"Insufficient data for {benchmark_name} rolling returns.")
+             st.warning("Insufficient data.")
         else:
             fig_b = px.line(bench_roll_disp, title=f"Benchmark Rolling Returns: {benchmark_name}", labels={'value':'CAGR %'})
             fig_b.add_hline(y=0, line_color='red')
