@@ -58,7 +58,6 @@ def calculate_rolling_returns(series, years_list=[3, 5, 10]):
         window = int(252 * yrs)
         if len(series) > window:
             start_values = series.shift(window)
-            # CAGR Formula
             rolling_cagr = (series / start_values) ** (1 / yrs) - 1
             results[f'{yrs} Year'] = rolling_cagr * 100
         else:
@@ -71,6 +70,11 @@ def calculate_sharpe(daily_returns, risk_free_rate=0.06):
     ann_vol = daily_returns.std() * np.sqrt(252)
     ann_ret = (1 + daily_returns.mean())**252 - 1
     return (ann_ret - risk_free_rate) / ann_vol
+
+def calculate_annual_returns(daily_returns):
+    """Calculates Calendar Year Returns from Daily Returns"""
+    yearly = (1 + daily_returns).resample('Y').prod() - 1
+    return yearly * 100
 
 # -----------------------------------------------------------------------------
 # DATA CLEANING & FETCHING
@@ -88,26 +92,19 @@ def clean_outliers(series):
     series = series.ffill()
 
     # 2. Rolling Median Filter
-    # We compare Price[t] vs Median of [t-2, t-1, t, t+1, t+2]
-    # This detects single-day glitches effectively.
     rolling_med = series.rolling(window=5, center=True).median()
-    
-    # Fill edges of median (first 2 and last 2 days) to avoid NaN comparison
     rolling_med = rolling_med.fillna(method='bfill').fillna(method='ffill')
     
-    # Threshold: If price is < 50% of median or > 200% of median, it's likely a glitch
-    # (Even in crashes, Index/ETFs don't drop 50% in a day and recover next day)
+    # Threshold: < 50% or > 200% of median is a glitch
     is_bad = (series < 0.5 * rolling_med) | (series > 2.0 * rolling_med)
     
     if is_bad.any():
-        print(f"cleaned {is_bad.sum()} bad ticks.")
         series.loc[is_bad] = np.nan
         series = series.ffill()
         
     return series
 
 def get_data(symbol, force_update=False):
-    # Sanitize symbol for filename
     safe_sym = symbol.replace('^', '').replace('=', '').replace(':', '').split(' ')[0]
     path = os.path.join(DATA_FOLDER, f"{safe_sym}.csv")
     
@@ -133,7 +130,6 @@ def get_data(symbol, force_update=False):
         try:
             data = yf.download(symbol, period="max", progress=False, auto_adjust=True)
             if not data.empty:
-                # Column Extraction
                 target_col = None
                 if isinstance(data.columns, pd.MultiIndex):
                     if 'Close' in data.columns.get_level_values(0):
@@ -155,12 +151,9 @@ def get_data(symbol, force_update=False):
             
     if series.empty: return series
 
-    # 3. Clean Data (Apply to ALL assets now)
+    # 3. Clean Data
     series = series.replace(0, np.nan).ffill()
-    
-    # Apply robust cleaner to everything to prevent Rolling Return spikes
     series = clean_outliers(series)
-        
     series.index = series.index.normalize()
     return series
 
@@ -212,7 +205,6 @@ with st.sidebar.expander("➕ Add Custom Asset"):
         st.session_state['flash_msg'] = "Custom assets cleared."
         st.rerun()
 
-# Merge Default + Custom
 ALL_TICKERS = {**DEFAULT_TICKERS, **st.session_state['custom_tickers']}
 
 # --- INPUTS ---
@@ -257,9 +249,7 @@ if st.button("Run Analysis"):
     # Fetch Data
     raw_df = fetch_aligned_data(ALL_TICKERS, selected, st.session_state['force'])
     
-    if raw_df.empty: 
-        st.error("No data fetched.")
-        st.stop()
+    if raw_df.empty: st.error("No data fetched."); st.stop()
 
     missing_assets = [t for t in selected if t not in raw_df.columns]
     if missing_assets:
@@ -360,9 +350,13 @@ if st.button("Run Analysis"):
         sharpe = calculate_sharpe(risk_df['Port'])
         dd_port, max_dd_port = calculate_drawdown(risk_df['Port'])
         dd_bench, max_dd_bench = calculate_drawdown(risk_df['Bench'])
+        
+        asset_rets = daily_rets_full.loc[mask_disp]
+        corr_matrix = asset_rets.corr()
     else:
         upside, downside, sharpe, max_dd_port, max_dd_bench = 0,0,0,0,0
         dd_port = pd.Series()
+        corr_matrix = pd.DataFrame()
 
     # Rolling
     roll_full = calculate_rolling_returns(port_idx_full, [3,5,10])
@@ -373,8 +367,17 @@ if st.button("Run Analysis"):
     bench_roll_full = calculate_rolling_returns(bench_idx_full, [3,5,10])
     bench_roll_disp = bench_roll_full[bench_roll_full.index.date >= start_d]
 
-    # Display
-    t1, t2, t3 = st.tabs(["💰 Wealth & SIP", "📊 Risk", "📉 Rolling"])
+    # Annual Returns Calculation
+    port_annual = calculate_annual_returns(port_ret_disp)
+    bench_annual = calculate_annual_returns(bench_ret_disp)
+    
+    # Combine for Plotting
+    df_port_ann = pd.DataFrame({'Year': port_annual.index.year, 'Return': port_annual.values, 'Type': 'Portfolio'})
+    df_bench_ann = pd.DataFrame({'Year': bench_annual.index.year, 'Return': bench_annual.values, 'Type': f'Benchmark ({benchmark_name})'})
+    annual_combined = pd.concat([df_port_ann, df_bench_ann])
+
+    # --- DISPLAY ---
+    t1, t2, t3, t4 = st.tabs(["💰 Wealth & SIP", "📅 Yearly Returns", "📊 Correlation & Risk", "📉 Rolling Analysis"])
     
     with t1:
         c1, c2, c3, c4 = st.columns(4)
@@ -387,7 +390,6 @@ if st.button("Run Analysis"):
         c2.metric("Portfolio Value", f"₹{res['Port_Value'].iloc[-1]:,.0f}" if not res.empty else "0")
         c3.metric("Portfolio XIRR", f"{xirr_port*100:.2f}%", delta = delta)
         c4.metric("Benchmark XIRR", f"{xirr_bench*100:.2f}%")
-        
         if enable_step_up:
             st.caption(f"Includes {step_up_pct}% annual step-up. Final monthly installment: ₹{current_monthly_sip:,.0f}")
 
@@ -406,6 +408,32 @@ if st.button("Run Analysis"):
             st.plotly_chart(fig_b, use_container_width=True)
 
     with t2:
+        st.subheader("Calendar Year Returns (Comparison)")
+        if not annual_combined.empty:
+            fig_yr = px.bar(
+                annual_combined, 
+                x='Year', 
+                y='Return', 
+                color='Type', 
+                barmode='group',
+                text='Return',
+                color_discrete_map={'Portfolio': 'green', f'Benchmark ({benchmark_name})': 'gray'}
+            )
+            fig_yr.update_traces(texttemplate='%{text:.1f}%', textposition='outside')
+            fig_yr.update_layout(xaxis_title="Year", yaxis_title="Return (%)")
+            st.plotly_chart(fig_yr, use_container_width=True)
+        else:
+            st.warning("Not enough data for annual returns.")
+
+    with t3:
+        st.subheader("Asset Correlation Matrix")
+        st.caption("How much assets move together. 1.0 = Lockstep, 0 = No Relation.")
+        if not corr_matrix.empty:
+            fig_corr = px.imshow(corr_matrix, text_auto=".2f", aspect="auto", color_continuous_scale="RdBu_r")
+            st.plotly_chart(fig_corr, use_container_width=True)
+        
+        st.write("---")
+        st.subheader("Risk Metrics")
         c1, c2, c3, c4, c5 = st.columns(5)
         c1.metric("Sharpe", f"{sharpe:.2f}")
         c2.metric("Max DD (Port)", f"{max_dd_port:.2f}%")
@@ -419,11 +447,21 @@ if st.button("Run Analysis"):
             fig.add_trace(go.Scatter(x=dd_bench.index, y=dd_bench, name='Benchmark', line=dict(color='red', dash='dot')))
             st.plotly_chart(fig, use_container_width=True)
 
-    with t3:
-        st.subheader("Portfolio Rolling CAGR")
+    with t4:
+        st.subheader("Portfolio Rolling CAGR (Averages)")
+        
+        avg_3y = roll_disp['3 Year'].mean()
+        avg_5y = roll_disp['5 Year'].mean()
+        avg_10y = roll_disp['10 Year'].mean()
+        
+        cm1, cm2, cm3 = st.columns(3)
+        cm1.metric("Avg 3-Year Return", f"{avg_3y:.2f}%" if pd.notna(avg_3y) else "N/A")
+        cm2.metric("Avg 5-Year Return", f"{avg_5y:.2f}%" if pd.notna(avg_5y) else "N/A")
+        cm3.metric("Avg 10-Year Return", f"{avg_10y:.2f}%" if pd.notna(avg_10y) else "N/A")
+        
         if roll_disp.dropna(how='all').empty: st.warning("Insufficient data.")
         else:
-            fig = px.line(roll_disp, title="Portfolio Rolling Returns", labels={'value':'CAGR %'})
+            fig = px.line(roll_disp, title="Portfolio Rolling Returns Trend", labels={'value':'CAGR %'})
             fig.add_hline(y=0, line_color='red')
             st.plotly_chart(fig, use_container_width=True)
 
