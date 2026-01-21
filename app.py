@@ -105,6 +105,7 @@ def clean_outliers(series):
     return series
 
 def get_data(symbol, force_update=False):
+    # Sanitize symbol for filename
     safe_sym = symbol.replace('^', '').replace('=', '').replace(':', '').split(' ')[0]
     path = os.path.join(DATA_FOLDER, f"{safe_sym}.csv")
     
@@ -376,20 +377,37 @@ if st.button("Run Analysis"):
     df_bench_ann = pd.DataFrame({'Year': bench_annual.index.year, 'Return': bench_annual.values, 'Type': f'Benchmark ({benchmark_name})'})
     annual_combined = pd.concat([df_port_ann, df_bench_ann])
 
+    # Calculate Win/Loss Count
+    wins = 0
+    losses = 0
+    common_years = port_annual.index.intersection(bench_annual.index)
+    for y in common_years:
+        if port_annual.loc[y] > bench_annual.loc[y]:
+            wins += 1
+        else:
+            losses += 1
+
     # --- DISPLAY ---
     t1, t2, t3, t4 = st.tabs(["💰 Wealth & SIP", "📅 Yearly Returns", "📊 Correlation & Risk", "📉 Rolling Analysis"])
     
     with t1:
         c1, c2, c3, c4 = st.columns(4)
-        delta=f"{(xirr_port-xirr_bench)*100:.2f}%"
-        if xirr_port - xirr_bench >= 0.0:
-            delta = f"Outperforms Benchmark by {delta}"
+        
+        # Specific User Request for Delta String
+        raw_diff = xirr_port - xirr_bench
+        diff_str = f"{abs(raw_diff)*100:.2f}%"
+        
+        if raw_diff >= 0:
+            delta_msg = f"Outperforms Benchmark by {diff_str}"
         else:
-            delta = f"Underperforms Benchmark by {delta}"            
+            delta_msg = f"Underperforms Benchmark by {diff_str}"
+            
         c1.metric("Total Invested", f"₹{invested:,.0f}")
         c2.metric("Portfolio Value", f"₹{res['Port_Value'].iloc[-1]:,.0f}" if not res.empty else "0")
-        c3.metric("Portfolio XIRR", f"{xirr_port*100:.2f}%", delta = delta)
+        # Attaching delta to Portfolio XIRR
+        c3.metric("Portfolio XIRR", f"{xirr_port*100:.2f}%", delta=delta_msg)
         c4.metric("Benchmark XIRR", f"{xirr_bench*100:.2f}%")
+        
         if enable_step_up:
             st.caption(f"Includes {step_up_pct}% annual step-up. Final monthly installment: ₹{current_monthly_sip:,.0f}")
 
@@ -408,7 +426,15 @@ if st.button("Run Analysis"):
             st.plotly_chart(fig_b, use_container_width=True)
 
     with t2:
-        st.subheader("Calendar Year Returns (Comparison)")
+        st.subheader("Calendar Year Performance")
+        
+        # Win/Loss Scorecard
+        col_w, col_l = st.columns(2)
+        col_w.metric("Years Portfolio Won", f"{wins} / {len(common_years)}")
+        col_l.metric("Years Benchmark Won", f"{losses} / {len(common_years)}")
+        
+        st.write("---")
+        
         if not annual_combined.empty:
             fig_yr = px.bar(
                 annual_combined, 
