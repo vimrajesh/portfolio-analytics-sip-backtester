@@ -16,7 +16,7 @@ DATA_FOLDER = 'market_data'
 # Default Built-in Tickers
 DEFAULT_TICKERS = {
     "GOLDBEES": "GOLDBEES.NS",
-    "NIFTY100": "^CNX100", 
+    "NIFTY50": "^NSEI", 
     "NIFTYMIDCAP150 (Proxy: Midcap 50)": "^NSEMDCP50", 
     "NIFTYSMLCAP250 (Proxy: Smallcap 100)": "^CNXSC"
 }
@@ -218,7 +218,7 @@ enable_step_up = st.sidebar.checkbox("Enable Annual Step-up?")
 step_up_pct = st.sidebar.number_input("Step-up % (Annual)", value=10.0, step=1.0) if enable_step_up else 0.0
 
 options = list(ALL_TICKERS.keys())
-selected = st.sidebar.multiselect("Select Assets", options, default=["NIFTY100", "GOLDBEES"])
+selected = st.sidebar.multiselect("Select Assets", options, default=["NIFTY50", "GOLDBEES"])
 
 if not selected: st.stop()
 
